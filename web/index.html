@@ -843,14 +843,14 @@
     <p class="hint">目标编码参数（观看者按档位接收：流畅/高清/超清），共享中修改即时生效。</p>
     <div class="row">
       <label>分辨率<select id="cfgRes">
-        <option value="3840x2160">4K</option><option value="2560x1440">2K</option>
+        <option value="3840x2160">4K</option><option value="2560x1440" selected>2K（推荐）</option>
         <option value="1920x1080">1080P</option><option value="1280x720">720P</option>
       </select></label>
       <label>帧率<select id="cfgFps">
-        <option value="60">60fps</option><option value="30">30fps</option><option value="24">24fps</option>
+        <option value="60">60fps</option><option value="30" selected>30fps（推荐）</option><option value="24">24fps</option>
       </select></label>
       <label>码率<select id="cfgBps">
-        <option value="60000000">60M</option><option value="30000000" selected>30M</option>
+        <option value="60000000">60M</option><option value="30000000" selected>30M（推荐）</option>
         <option value="15000000">15M</option><option value="8000000">8M</option><option value="4000000">4M</option>
       </select></label>
       <label>编码<select id="codecSel">
@@ -860,6 +860,8 @@
       </select></label>
     </div>
     <p class="hint">高帧率会分摊码率，追求单帧清晰度建议 24/30fps；H.264 优先硬件编码（游戏/视频场景大幅降低 CPU 占用），VP8 兼容最广。<b>该编码设置仅应用于屏幕共享；摄像头固定使用 VP8</b>；屏幕共享中切换需重新选择窗口/屏幕。</p>
+    <p class="hint" style="color:#fbbf24">💡 4K / 60fps 对多数核显与入门独显偏高：超出硬件编码能力时会回落软件编码，复杂画面（视频、游戏、快速滚动）出现卡顿与画面忽清忽糊。普通使用建议保持「2K + 30fps + 30M」。</p>
+    <p class="hint" style="color:#8fa3c4;font-size:11px">以上为默认推荐档；<b>重启服务后会自动恢复这三个默认值</b>（分辨率 2K / 帧率 30fps / 码率 30M）。</p>
   </div>
 </div>
 
@@ -998,6 +1000,7 @@ let peers = new Map();        // peerId -> info
 let streamOwners = new Map(); // streamId -> ownerId
 let streamCfg = new Map();    // streamId -> {frameRate, bitrate, width, height}（发送端配置）
 let decodeLimit = new Map();  // streamId -> 连续低帧率采样计数
+let fpsPrev = new Map();      // streamId -> {decoded, at}（framesDecoded 差值算 fps 兜底：Safari 无 framesPerSecond）
 let streamStart = new Map();  // streamId -> 连接开始时间（ontrack 记录）
 let manualTier = new Map();   // streamId -> 用户手动选择的档位（l/m/h，优先于聚焦逻辑）
 let streamCache = new Map();  // streamId -> MediaStream（ontrack 缓存，渲染后恢复）
@@ -1010,8 +1013,10 @@ let lastResub = 0;            // 订阅 ICE 失败重建防抖
 let wsRtt = null;
 let myWatchers = 0; // 当前观看我的共享的人数
 let chatSeen = new Set(); // 已渲染聊天消息的 seq（去重：历史/实时/重连可能重复下发）
-const appVer = '0.4.4'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
-const sharerCfg = { width: 3840, height: 2160, frameRate: 60, bitrate: 30000000 };
+const appVer = '0.4.5'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
+// 默认 2K/30fps/30M：4K60 对多数核显/入门独显的硬编能力偏高，会回落软编导致复杂画面卡顿+降分辨率模糊。
+// 用户可在「清晰度设置」自行调高；超出硬件能力时编码器会自动降分辨率（表现为画面忽清忽糊）。
+const sharerCfg = { width: 2560, height: 1440, frameRate: 30, bitrate: 30000000 };
 
 init();
 
@@ -1544,7 +1549,7 @@ async function init() {
       camCfg.frameRate = Number($('camFps').value);
       camCfg.bitrate = Number($('camBps').value);
       savePref('teashare_cam', JSON.stringify(camCfg)); // 跨会话保存
-      if (camPC) updateCamParams().catch(() => {});
+      if (camPC) { updateCamParams().catch(() => {}); sendCamConfig(); }
     });
   });
   // 摄像头设置弹窗打开时回填当前值
@@ -1783,6 +1788,12 @@ function onMessage(m) {
       streamStart.delete(m.id);
       manualTier.delete(m.id);
       _streamRate.delete(m.id);
+      fpsPrev.delete(m.id);
+      // 子流残留清理：音频通道 id 形如 uX-a-mic，而 stream-removed 的 m.id 是 uX-a，
+      // 精确 delete 会漏掉 → 必须按 m.id 前缀一并清理（否则速率/计数/时长永久残留）
+      for (const mp of [decodeLimit, streamStart, manualTier, _streamRate, fpsPrev, streamCfg]) {
+        for (const k of mp.keys()) { if (k === m.id || k.startsWith(m.id + '-')) mp.delete(k); }
+      }
       // 轨映射清理：仅匹配被移除流及其直接子流（m.id / m.id-），
       // 不按 ownerId 前缀级联——否则移除音频子流(uX-a)会误删主视频(uX)的映射 → 左下角统计消失
       for (const [tid, sid] of trackOf) { if (sid === m.id || sid.startsWith(m.id + '-')) trackOf.delete(tid); }
@@ -2025,7 +2036,10 @@ function renderMyCard() {
   el.querySelector('#btnMicCfg').onclick = () => { $('micCfgModal').hidden = false; };
   el.querySelector('#btnCamCfg').onclick = () => { fillCamCfg(); $('camCfgModal').hidden = false; };
   el.querySelector('#btnSysCfg').onclick = () => { $('sysCfgModal').hidden = false; };
-  el.querySelector('#btnCfg').onclick = () => { $('cfgCfgModal').hidden = false; };
+  el.querySelector('#btnCfg').onclick = () => {
+    if (window.fillSharerCfg) window.fillSharerCfg();
+    $('cfgCfgModal').hidden = false;
+  };
   const invBtn = el.querySelector('#btnInviteCtl');
   if (invBtn) invBtn.onclick = openInviteModal; // host 专属：邀请对方控制（按钮随 myIsHost 渲染）
   loadMicSources();
@@ -2046,6 +2060,12 @@ function renderMyCard() {
       await toggleAudioShare('mic');
     }
   });
+  // 打开清晰度设置时回填当前实际值（刷新/重启服务后即为默认 2K/30fps/30M）
+  window.fillSharerCfg = () => {
+    $('cfgRes').value = sharerCfg.width + 'x' + sharerCfg.height;
+    $('cfgFps').value = String(sharerCfg.frameRate);
+    $('cfgBps').value = String(sharerCfg.bitrate);
+  };
   ['cfgRes', 'cfgFps', 'cfgBps'].forEach(id => {
     $(id).addEventListener('change', async () => {
       const oldCfg = { ...sharerCfg };
@@ -2090,15 +2110,35 @@ function updateMyHostLine() {
 }
 
 // 上报编码配置（供接收端按发送端目标帧率判断解码受限）
+// frameRate 取「配置目标」与「实际采集」的较小值：30Hz 屏/被浏览器降帧时按真实帧率上报，
+// 避免观众端以 60fps 为基准误判「解码受限」
 function sendShareConfig() {
   if (!myStream) return;
   const s = myTrack.getSettings();
+  const realFps = (s && s.frameRate) ? Math.round(s.frameRate) : 0;
+  const fps = realFps > 0 ? Math.min(sharerCfg.frameRate, realFps) : sharerCfg.frameRate;
   send({
     type: 'share-config',
-    frameRate: sharerCfg.frameRate,
+    frameRate: fps,
     bitrate: sharerCfg.bitrate,
     width: s.width || sharerCfg.width,
     height: s.height || sharerCfg.height,
+  });
+}
+
+// 摄像头配置上报（屏幕共享与摄像头可并存，各自独立上报；ownerId 由服务端按流 id 归属）
+function sendCamConfig() {
+  if (!camTrack) return;
+  const s = camTrack.getSettings();
+  const realFps = (s && s.frameRate) ? Math.round(s.frameRate) : 0;
+  const fps = realFps > 0 ? Math.min(camCfg.frameRate, realFps) : camCfg.frameRate;
+  send({
+    type: 'share-config',
+    isCam: true,
+    frameRate: fps,
+    bitrate: camCfg.bitrate,
+    width: s.width || camCfg.width,
+    height: s.height || camCfg.height,
   });
 }
 
@@ -2453,10 +2493,10 @@ function updateSenderParams() {
     if (params.encodings && params.encodings.length) {
       // 保帧率：带宽/编码压力不足时降分辨率而非降帧率（避免 4K 被压到 30fps）
       params.degradationPreference = 'maintain-framerate';
-      // 基于实际采集分辨率计算目标缩放（采集固定为屏幕最大分辨率）
+      // 基于实际采集分辨率计算目标缩放（采集已跟随 sharerCfg，通常 scaleH=1 不缩放）
       const st = myTrack.getSettings();
       const baseW = st.width || sharerCfg.width;
-      const scaleH = Math.max(1, baseW / sharerCfg.width); // 目标分辨率对应的 h 层缩放（支持小数）
+      const scaleH = Math.max(1, baseW / sharerCfg.width); // 采集小于目标时不放大（兜底 1）
       for (const enc of params.encodings) {
         enc.maxFramerate = sharerCfg.frameRate; // 各层统一帧率
         if (enc.rid === 'h' || !enc.rid) { // 无 rid（单层 h264 降级）视为 h 层
@@ -2479,9 +2519,10 @@ function updateSenderParams() {
 async function getCaptureStream() {
   return navigator.mediaDevices.getDisplayMedia({
     video: {
-      // 采集固定为屏幕最大分辨率（4K），分辨率目标通过编码端 scaleResolutionDownBy 实现
-      width: { ideal: 3840, max: 3840 },
-      height: { ideal: 2160, max: 2160 },
+      // 采集分辨率跟随「清晰度设置」目标值（不再恒求 4K）：
+      // 采集 4K 再缩放编码，缩放与编码开销依然存在；直接按目标采集可显著降低 CPU/GPU 负载
+      width: { ideal: sharerCfg.width, max: sharerCfg.width },
+      height: { ideal: sharerCfg.height, max: sharerCfg.height },
       frameRate: { ideal: sharerCfg.frameRate, max: sharerCfg.frameRate },
     },
     // 音频独立（单独"共享音频"按钮），不与屏幕共享捆绑
@@ -2932,6 +2973,8 @@ function updateCamParams() {
   try {
     const params = sender.getParameters();
     if (params.encodings && params.encodings.length) {
+      // 与屏幕共享保持一致：带宽不足时优先保帧率（降分辨率），避免画面掉帧卡顿
+      params.degradationPreference = 'maintain-framerate';
       const st = camTrack.getSettings();
       const baseW = st.width || camCfg.width;
       const scaleH = Math.max(1, baseW / camCfg.width);
@@ -2941,7 +2984,7 @@ function updateCamParams() {
           enc.maxBitrate = camCfg.bitrate;
           enc.scaleResolutionDownBy = scaleH;
         } else if (enc.rid === 'm') {
-          enc.maxBitrate = 4_000_000;
+          enc.maxBitrate = Math.min(4_000_000, camCfg.bitrate); // 不超用户设定码率
           enc.scaleResolutionDownBy = Math.max(1, scaleH * 2);
         } else if (enc.rid === 'l') {
           enc.maxBitrate = 300_000;
@@ -2984,6 +3027,8 @@ async function toggleCameraShare() {
   $('myCamVideo').hidden = false;
   camPC = createPublishPC(camTrack, camCfg, 'camera');
   pubIceRetry['camera'] = 0; // 重置 ICE 自动重试计数
+  updateCamParams().catch(() => {}); // 应用摄像头编码参数
+  sendCamConfig();                   // 上报摄像头配置（观众端据此判断解码受限）
   $('btnCam').innerHTML = ICON_STOP; // 共享中：停止图标
   $('btnCam').classList.remove('idle');
   $('btnCam').classList.add('active');
@@ -5339,6 +5384,18 @@ function videoStats() {
           m.pkts = s.packetsReceived || 0;
           m.fps = s.framesPerSecond || 0;
           m.decoded = s.framesDecoded || 0;
+          // fps 兜底：Safari/部分环境无 framesPerSecond（恒 0）→ 用 framesDecoded 累计差算真实帧率
+          // framesPerSecond 有值且 >0 时优先用它（浏览器已算好的瞬时值，更平滑）
+          {
+            const now = Date.now();
+            const pv = fpsPrev.get(sid);
+            let calcFps = 0;
+            if (pv && now > pv.at && m.decoded >= pv.decoded) {
+              calcFps = (m.decoded - pv.decoded) * 1000 / (now - pv.at);
+            }
+            fpsPrev.set(sid, { decoded: m.decoded, at: now });
+            if (!m.fps && calcFps > 0) m.fps = Math.round(calcFps);
+          }
           m.dropped = s.framesDropped || 0;
           m.keyFrames = s.keyFramesDecoded || 0;
           m.jitter = s.jitter || 0;
@@ -5425,14 +5482,22 @@ function videoStats() {
       }
       const v = isCam ? el.querySelector('[data-cam]') : el.querySelector('video');
       const res = v && v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '?';
-      // 解码受限判定：以发送端配置的目标帧率为基准
+      // 解码受限判定：以「当前档位实际应得的帧率」为基准（各层帧率统一，档位只影响分辨率/码率）
       const cfg = streamCfg.get(sid);
+      const tier = manualTier.get(sid) || 'l';
       const target = (cfg && cfg.frameRate) || (isCam ? 30 : 60);
       const limitFps = target * 0.7;
+      // 该档位的码率上限（与发送端 updateSenderParams/updateCamParams 一致）
+      const tierBps = isCam
+        ? (tier === 'h' ? (cfg && cfg.bitrate) || 2_000_000 : tier === 'm' ? 4_000_000 : 300_000)
+        : (tier === 'h' ? (cfg && cfg.bitrate) || 30_000_000 : tier === 'm' ? 4_000_000 : 500_000);
       const lowFps = m.fps > 0 && m.fps < limitFps;
       const cnt = decodeLimit.get(sid) || 0;
       decodeLimit.set(sid, lowFps ? cnt + 1 : 0);
       const isLimited = decodeLimit.get(sid) >= 3; // 连续 ~6 秒
+      // 受限成因：若该档位码率本就很低（流畅档 500K/摄像头 300K），掉帧更可能是「码率不足」而非「解码不足」
+      const tierLowBitrate = tierBps <= 1_000_000;
+      const limitReason = tierLowBitrate ? 'bitrate' : 'decode';
       const limTxt = isLimited ? ' | ⚠ 解码受限' : '';
       const pipTxt = (pipError && pipError.streamId === sid) ? ` | ⚠ ${pipError.msg}` : '';
       // 摄像头/主视频：接收信息叠加显示在画面左下角（与底部 stats 分离）
@@ -5450,7 +5515,9 @@ function videoStats() {
       // 底部 stats 行：由 renderGrid 常驻显示"对方 IP + 主机昵称"，此处不再写入
       const rows = [
         ['状态', isLimited
-          ? `<span class="warn">⚠ 解码能力不足，帧数被限制（实际 ${m.fps}fps，发送端目标 ${target}fps）— 可切换更低档位提升帧率</span>`
+          ? (limitReason === 'bitrate'
+            ? `<span class="warn">⚠ 帧率偏低（${m.fps}fps / 目标 ${target}fps），当前档位码率上限约 ${fmtRate(tierBps)}，多半是码率不足 — 建议<b>切换更高档位</b>提升流畅度</span>`
+            : `<span class="warn">⚠ 解码能力不足，帧数被限制（实际 ${m.fps}fps，发送端目标 ${target}fps）— 可切换更低档位提升帧率</span>`)
           : `<span class="ok">已连接</span>（${subPC.connectionState || '-'}）`],
         ['分辨率', res],
         ['帧率', m.fps + 'fps' + (isLimited ? ' <span class="warn">(受限)</span>' : '')],
@@ -5495,9 +5562,11 @@ function videoStats() {
         }
       }
     }
-    // 我的卡片汇总
-    const v = document.getElementById('myVideo');
-    const vs = v.videoWidth ? `${v.videoWidth}×${v.videoHeight}` : '';
+    // 我的卡片汇总（分辨率：屏幕共享优先；仅共享摄像头时取摄像头画面）
+    const vScreen = document.getElementById('myVideo');
+    const vCam = document.getElementById('myCamVideo');
+    const vRes = (vScreen && vScreen.videoWidth) ? vScreen : ((vCam && vCam.videoWidth) ? vCam : null);
+    const vs = vRes ? `${vRes.videoWidth}×${vRes.videoHeight}` : '';
     const loss = pkts + lost > 0 ? (100 * lost / (pkts + lost)).toFixed(1) : '-';
     const wsTxt = wsRtt != null ? `信号 ${wsRtt}ms` : '';
     const wTxt = myStream ? (myWatchers > 0 ? `共享中，${myWatchers} 人观看 | ` : '') : '';
@@ -5508,6 +5577,7 @@ function videoStats() {
       `${wTxt}${vs} ${wsTxt}<br>` +
       `发 ${fmtRate(prevSentRate(sent))} | 累计发送 ${(_sentAccum / 1048576).toFixed(2)} MB | ` +
       `收 ${fmtRate(prevRate(recv))} | 累计接收 ${(_recvAccum / 1048576).toFixed(2)} MB | 丢包 ${loss}%`;
+    st.style.color = ''; // 复位颜色：避免一次网络抖动后整行永久红字（连接已恢复也变色）
     // 弹窗兜底刷新：独立于 perStream 循环，确保打开中的详情实时更新
     if (detailModalTarget) {
       const dl = document.getElementById('detail-' + detailModalTarget);

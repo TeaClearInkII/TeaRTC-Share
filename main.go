@@ -53,7 +53,7 @@ const (
 	caCN         = "TeaShare Local CA"
 	caValidDays  = 3650
 	srvValidDays = 365
-	appVersion   = "0.4.4"
+	appVersion   = "0.4.5"
 )
 
 var verboseFlag atomic.Bool // 日志调试模式（-v 启动或运行时 /api/log-level 切换）
@@ -2558,7 +2558,9 @@ func (t *rewriteTrack) Kind() webrtc.RTPCodecType {
 }
 
 // WriteRTP 按每个观看者协商的 SSRC 分别改写后写入
-// 注意：先快照 writer 再释放锁，避免写入阻塞（TCP 背压）时挂起 Bind/Unbind
+// 注意：先快照 writer 再释放锁，避免写入阻塞（TCP 背压）时挂起 Bind/Unbind。
+// 单个观看者写失败只跳过它（可能是瞬时背压/该连接已断），不能 return：
+// 否则一个观看者卡住会让整条流的转发协程退出，导致所有观看者一起断流。
 func (t *rewriteTrack) WriteRTP(p *rtp.Packet) error {
 	t.mu.Lock()
 	writers := make(map[webrtc.SSRC]webrtc.TrackLocalWriter, len(t.writers))
@@ -2566,13 +2568,16 @@ func (t *rewriteTrack) WriteRTP(p *rtp.Packet) error {
 		writers[ssrc] = w
 	}
 	t.mu.Unlock()
+	srcSSRC := p.Header.SSRC
+	var lastErr error
 	for ssrc, w := range writers {
 		p.Header.SSRC = uint32(ssrc)
 		if _, err := w.WriteRTP(&p.Header, p.Payload); err != nil {
-			return err
+			lastErr = err // 记录但不中断其它观看者
 		}
 	}
-	return nil
+	p.Header.SSRC = srcSSRC // 还原，便于后续复用该 packet
+	return lastErr
 }
 
 // onStreamAudio 处理共享者的音频 track（音频恒独立流：key = ownerID+"-a"，多通道可共存）
@@ -2613,9 +2618,8 @@ func (h *hub) onStreamAudio(ownerID string, remote *webrtc.TrackRemote, sourcePC
 			if err != nil {
 				return
 			}
-			if err := audioLocal.WriteRTP(pkt); err != nil {
-				return
-			}
+			// 单个观看者写失败已在其内部跳过，不因之退出读循环（否则全体断音）
+			_ = audioLocal.WriteRTP(pkt)
 		}
 	}()
 	if isNew {
@@ -2665,9 +2669,8 @@ func (h *hub) onStreamLayer(ownerID string, remote *webrtc.TrackRemote, rid stri
 			if err != nil {
 				return
 			}
-			if err := local.WriteRTP(pkt); err != nil {
-				return
-			}
+			// WriteRTP 内部已跳过单个失败观看者，此处不再因写失败而退出整个读循环
+			_ = local.WriteRTP(pkt)
 		}
 	}()
 
@@ -2681,6 +2684,19 @@ func (h *hub) onStreamLayer(ownerID string, remote *webrtc.TrackRemote, rid stri
 		log.Printf("stream-added: %s(%s) 新流广播", streamID, oname)
 		h.broadcast(map[string]any{"type": "stream-added", "id": streamID, "ownerId": ownerID, "ownerName": oname, "codec": remote.Codec().MimeType})
 		go s.streamKeeper(st) // 流保活：REMB（防 Safari 无接收端反馈暂停视频帧）+ 周期性 PLI（关键帧保底）
+		// 补广播共享者编码配置：前端 share-config 早于建流到达被暂存在 streamCfgs，
+		// 此处补发给观众端，否则其 streamCfg 为空 → 「解码受限」按兜底 60fps 误判
+		h.mu.Lock()
+		if cfg, ok := h.streamCfgs[streamID]; ok {
+			h.mu.Unlock()
+			h.broadcast(map[string]any{
+				"type": "share-config", "ownerId": streamID,
+				"frameRate": cfg["frameRate"], "bitrate": cfg["bitrate"],
+				"width": cfg["width"], "height": cfg["height"],
+			})
+		} else {
+			h.mu.Unlock()
+		}
 	}
 	// 每次层到达都补订：覆盖"流条目存在但层未就绪时观看者被跳过"的竞态（首次页面/刷新时黑屏隐患）
 	s.ensureAllSubscribers()
@@ -2758,12 +2774,17 @@ func (s *SFU) ensureSubscriber(viewerID string) {
 		// 订阅层：优先保留观看者已选档位（vc.tiers），否则默认流畅（省带宽）
 		tier := vc.tiers[id]
 		local := st.Layers[tier]
+		effTier := tier
 		if local == nil {
 			local = st.Layers["l"]
+			effTier = "l"
 		}
 		if local == nil {
-			for _, l := range st.Layers {
+			// 兜底取任意可用层（单层流无 rid 时被记为 "m" 等）——必须记录实际层名，
+			// 否则 vc.tiers 记 "l" 而实际订的是 "m"，forwardPLI 取 st.Remote["l"]=nil 直接退出
+			for rid, l := range st.Layers {
 				local = l
+				effTier = rid
 				break
 			}
 		}
@@ -2789,10 +2810,10 @@ func (s *SFU) ensureSubscriber(viewerID string) {
 			continue
 		}
 		vc.senders[id] = sender
-		if tier == "" {
-			tier = "l"
+		if effTier == "" {
+			effTier = "l"
 		}
-		vc.tiers[id] = tier // 保留用户档位（不因其他流变更/重协商重置）
+		vc.tiers[id] = effTier // 记录实际订阅层（不因其他流变更/重协商重置）
 		go s.forwardPLI(vc, id, sender, st)
 		changed = true
 		logV("subscribe: %s 已订阅流 %s", viewerID, id)
@@ -2887,7 +2908,8 @@ func (s *SFU) resetSubscriber(viewerID string) {
 	s.ensureSubscriber(viewerID)
 }
 
-// forwardPLI 把观看者发来的关键帧请求转发给共享者（按当前档位的 SSRC 改写）
+// forwardPLI 把观看者发来的关键帧请求转发给共享者（按当前档位的 SSRC 改写）；
+// 同时监听 RTCP 接收报告，丢包率过高时主动补一次关键帧请求（替代原先每 2 秒的强制 PLI）。
 func (s *SFU) forwardPLI(vc *viewerConn, streamID string, sender *webrtc.RTPSender, st *stream) {
 	for {
 		pkts, _, err := sender.ReadRTCP()
@@ -2906,19 +2928,39 @@ func (s *SFU) forwardPLI(vc *viewerConn, streamID string, sender *webrtc.RTPSend
 		if remote == nil || srcPC == nil {
 			return
 		}
+		needKF := false
 		for _, pkt := range pkts {
-			if pli, ok := pkt.(*rtcp.PictureLossIndication); ok {
-				pli.MediaSSRC = ssrc
+			switch p := pkt.(type) {
+			case *rtcp.PictureLossIndication:
+				p.MediaSSRC = ssrc
 				if srcPC.ConnectionState() == webrtc.PeerConnectionStateConnected {
-					srcPC.WriteRTCP([]rtcp.Packet{pli}) //nolint:errcheck
+					srcPC.WriteRTCP([]rtcp.Packet{p}) //nolint:errcheck
+				}
+			case *rtcp.ReceiverReport:
+				// 观看端报告丢包率 > 10% → 主动请求关键帧（不依赖浏览器自身 PLI 时机）
+				for _, r := range p.Reports {
+					if r.FractionLost > 25 { // 25/256 ≈ 10%
+						needKF = true
+					}
 				}
 			}
+		}
+		if needKF && srcPC.ConnectionState() == webrtc.PeerConnectionStateConnected {
+			srcPC.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}}) //nolint:errcheck
 		}
 	}
 }
 
 // streamKeeper 流保活：每秒向源发 REMB（Safari 收不到接收端带宽反馈时会暂停视频帧，音频不受影响），
-// 每 2 秒发一次 PLI（关键帧保底，覆盖推流端偶发漏发关键帧的场景）。流移除或源连接断开即退出。
+// 每 30 秒发一次 PLI 作关键帧兜底（覆盖推流端偶发漏发关键帧）。
+//
+// 注意：PLI 会让编码器立即产生一个 IDR 关键帧（体积约为普通 P 帧的 20~50 倍），
+// 4K 下一个关键帧可达数百 KB~1MB，且会打断参考帧链、令后续数帧质量下降。
+// 原先每 2 秒强制一次 → 复杂画面下表现为「时不时卡一下」（局域网同样存在，与带宽无关）。
+// 关键帧的实际请求已由这些路径按需覆盖，周期性兜底只需低频：
+//   - rewriteTrack.Bind()（新观看者接入/ReplaceTrack 换层）→ requestKeyFrame()
+//   - forwardPLI()（观看端主动发 PLI，如解码异常）
+//   - handleViewerConfig()（切档位后向源请求）
 func (s *SFU) streamKeeper(st *stream) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -2943,7 +2985,7 @@ func (s *SFU) streamKeeper(st *stream) {
 		s.mu.Unlock()
 		pc.WriteRTCP([]rtcp.Packet{&rtcp.ReceiverEstimatedMaximumBitrate{Bitrate: 30_000_000, SSRCs: ssrcs}}) //nolint:errcheck
 		ticks++
-		if ticks%2 == 0 {
+		if ticks%30 == 0 { // 30 秒兜底一次（原为 2 秒，会周期性打断编码导致卡顿）
 			pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: first}}) //nolint:errcheck
 		}
 	}
@@ -3072,28 +3114,36 @@ func (p *peer) handleCandidate(m map[string]any) {
 }
 
 // handleShareConfig 记录并广播共享者的编码配置（供接收端判断解码受限）
+// 注意：前端 share-config 早于 publish-offer 到达（createOffer 是异步的），此时流尚未创建。
+// 因此不能因「流不存在」丢弃配置 —— 先缓存到 streamCfgs，等 onStreamLayer 建流时再补广播。
 func (p *peer) handleShareConfig(m map[string]any) {
 	h := p.hub
-	h.sfu.mu.Lock()
-	_, hasStream := h.sfu.streams[p.id]
-	h.sfu.mu.Unlock()
-	if !hasStream {
-		return
-	}
 	cfg := map[string]any{
 		"frameRate": m["frameRate"],
 		"bitrate":   m["bitrate"],
 		"width":     m["width"],
 		"height":    m["height"],
 	}
+	// 屏幕共享 key = peerId；摄像头 key = peerId+"-cam"（与 onStreamLayer 的 streamID 一致）
+	isCam, _ := m["isCam"].(bool)
+	key := p.id
+	if isCam {
+		key = p.id + "-cam"
+	}
 	h.mu.Lock()
 	if h.streamCfgs == nil {
 		h.streamCfgs = make(map[string]map[string]any)
 	}
-	h.streamCfgs[p.id] = cfg
+	h.streamCfgs[key] = cfg // 无条件缓存（流未建也要留，建流后补发）
 	h.mu.Unlock()
+	h.sfu.mu.Lock()
+	_, hasStream := h.sfu.streams[key]
+	h.sfu.mu.Unlock()
+	if !hasStream {
+		return // 流尚未创建：onStreamLayer 建流后会补广播（见 onStreamLayer 末尾）
+	}
 	h.broadcast(map[string]any{
-		"type": "share-config", "ownerId": p.id,
+		"type": "share-config", "ownerId": key,
 		"frameRate": cfg["frameRate"], "bitrate": cfg["bitrate"],
 		"width": cfg["width"], "height": cfg["height"],
 	})
@@ -3112,8 +3162,10 @@ func (p *peer) handleViewerConfig(m map[string]any) {
 		return
 	}
 	newLocal := st.Layers[tier]
+	effTier := tier
 	if newLocal == nil {
 		newLocal = st.Layers["l"] // 目标层未就绪时回退默认档位（流畅）
+		effTier = "l"
 	}
 	oldSender := vc.senders[streamID]
 	if oldSender == nil || newLocal == nil {
@@ -3135,9 +3187,9 @@ func (p *peer) handleViewerConfig(m map[string]any) {
 		return
 	}
 	vc.senders[streamID] = newSender
-	vc.tiers[streamID] = tier
+	vc.tiers[streamID] = effTier // 记录「实际生效」的层（回退时不是用户请求值），保证 forwardPLI 取到正确层
 	go s.forwardPLI(vc, streamID, newSender, st)
-	remote := st.Remote[tier]
+	remote := st.Remote[effTier]
 	srcPC := st.SourcePC
 	var ssrc uint32
 	if remote != nil {
