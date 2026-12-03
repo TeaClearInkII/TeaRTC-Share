@@ -53,7 +53,7 @@ const (
 	caCN         = "TeaShare Local CA"
 	caValidDays  = 3650
 	srvValidDays = 365
-	appVersion   = "0.4.3"
+	appVersion   = "0.4.4"
 )
 
 var verboseFlag atomic.Bool // 日志调试模式（-v 启动或运行时 /api/log-level 切换）
@@ -86,7 +86,9 @@ func main() {
 	}
 
 	addrs := detectIPv6()
+	ipv4Addrs := detectIPv4()
 	ipv6Info.LocalAddrs = addrs // 启动期同步设置（单线程，无需锁）
+	ipv6Info.LocalIPv4 = ipv4Addrs
 	ipv6Info.Route = false
 	for _, dns := range v6DNS {
 		if probeUDP6(dns, 3*time.Second) {
@@ -96,7 +98,7 @@ func main() {
 	}
 	go refreshPublicIP() // 公网可达性后台查询（离线不阻塞启动）
 
-	caPEM, err := ensureCerts("certs", addrs)
+	caPEM, err := ensureCerts("certs", append(append([]string{}, addrs...), ipv4Addrs...))
 	if err != nil {
 		log.Fatalf("证书初始化失败: %v", err)
 	}
@@ -177,7 +179,42 @@ func main() {
 		ipv6Mu.RLock()
 		ipv6 := ipv6Info
 		ipv6Mu.RUnlock()
-		json.NewEncoder(w).Encode(map[string]any{"addrs": addrs, "port": *port, "iceServers": ice, "myHostName": h.myHostName(), "version": appVersion, "serverStart": h.serverStart, "ipv6": ipv6})
+		// 分组地址清单：本地 IPv6 / 本地 IPv4（局域网·Tailscale·其它）/ 公网
+		type addrItem struct {
+			IP   string `json:"ip"`
+			Kind string `json:"kind"` // private | cgnat | public
+			Note string `json:"note"` // 中文说明（前端直接用）
+		}
+		var groups = map[string][]addrItem{
+			"localIPv6":  {},
+			"localIPv4":  {},
+			"publicIPv6": {},
+			"publicIPv4": {},
+		}
+		// 本机自测回环（始终可用，便于本机验证）
+		groups["loopback"] = []addrItem{{IP: "127.0.0.1", Kind: "loopback", Note: "仅本机浏览器自测"}}
+		for _, a := range addrs {
+			groups["localIPv6"] = append(groups["localIPv6"], addrItem{IP: a, Kind: "public", Note: "局域网/公网 IPv6"})
+		}
+		for _, a := range ipv4Addrs {
+			ip := net.ParseIP(a)
+			kind := ipv4Kind(ip)
+			note := "公网 IPv4"
+			switch kind {
+			case "private":
+				note = "局域网（同 WiFi/路由器可访问）"
+			case "cgnat":
+				note = "Tailscale 虚拟网 IP（已加入同账号/被共享的设备可访问）"
+			}
+			groups["localIPv4"] = append(groups["localIPv4"], addrItem{IP: a, Kind: kind, Note: note})
+		}
+		if ipv6.PublicIPv6 != "" {
+			groups["publicIPv6"] = append(groups["publicIPv6"], addrItem{IP: ipv6.PublicIPv6, Kind: "public", Note: "公网 IPv6（需对方也开启 IPv6）"})
+		}
+		if ipv6.PublicIPv4 != "" {
+			groups["publicIPv4"] = append(groups["publicIPv4"], addrItem{IP: ipv6.PublicIPv4, Kind: "public", Note: "公网 IPv4（通常需路由器端口转发/穿透才有用）"})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"addrs": addrs, "addrGroups": groups, "port": *port, "iceServers": ice, "myHostName": h.myHostName(), "version": appVersion, "serverStart": h.serverStart, "ipv6": ipv6})
 	})
 
 	srv := &http.Server{
@@ -211,7 +248,15 @@ func main() {
 		log.Println(" 公网 IPv6 检测:  后台进行中（可在页面「关于」查看主机网络状态）")
 		log.Println(" 浏览端也需开启 IPv6 才能通过 IPv6 访问（可在页面「关于」复制提示给对方）")
 	} else {
-		log.Println(" !! 未检测到可用的全局 IPv6 地址，请检查网络")
+		log.Println(" !! 未检测到可用的全局 IPv6 地址（仅可使用下方 IPv4 地址）")
+	}
+	if len(ipv4Addrs) > 0 {
+		log.Println(" 观看地址（IPv4，同网络/已连 Tailscale 的设备可用）:")
+		for _, a := range ipv4Addrs {
+			log.Printf("   https://%s:%d", a, *port)
+		}
+	} else {
+		log.Println(" (未检测到可用 IPv4 地址)")
 	}
 	log.Printf(" 本机自测:      https://127.0.0.1:%d", *port)
 	log.Println(" CA 证书:       certs\\ca.crt （对方安装后访问无警告）")
@@ -291,6 +336,7 @@ var v6DNS = []string{
 // ipv6Status 主机 IPv6 检测结果（前端「关于」弹窗告知，注明为主机信息）
 type ipv6Status struct {
 	LocalAddrs []string `json:"localAddrs"` // 本机可用全局 IPv6 地址
+	LocalIPv4  []string `json:"localIPv4"`  // 本机可用 IPv4 地址（局域网/公网/Tailscale）
 	Route      bool     `json:"route"`      // 出站源地址可用（UDP6 connect 成功）
 	Public     bool     `json:"public"`     // 公网 IPv6 可达
 	PublicIPv6 string   `json:"publicIPv6"` // 公网 IPv6 地址
@@ -439,6 +485,78 @@ func usableIPv6(ip net.IP) bool {
 		return false
 	}
 	return true
+}
+
+// detectIPv4 枚举本机可用 IPv4 地址（局域网 192.168/10/172.16-31、Tailscale 100.x、其它全局地址；排除回环/链路本地）
+func detectIPv4() []string {
+	seen := make(map[string]bool)
+	var list []string
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		log.Printf("枚举网卡失败（IPv4）: %v", err)
+		return nil
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipnet.IP.To4()
+			if ip4 == nil || !usableIPv4(ip4) {
+				continue
+			}
+			s := ip4.String()
+			if seen[s] {
+				continue
+			}
+			seen[s] = true
+			list = append(list, s)
+		}
+	}
+	sort.Strings(list)
+	return list
+}
+
+// usableIPv4 过滤：排除回环、链路本地 169.254/16、未指定/组播/广播
+func usableIPv4(ip net.IP) bool {
+	if ip == nil || !ip.IsGlobalUnicast() {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip[0] == 169 && ip[1] == 254 { // 169.254.0.0/16 链路本地（APIPA）
+		return false
+	}
+	if ip.Equal(net.IPv4bcast) {
+		return false
+	}
+	return true
+}
+
+// ipv4Kind 归类 IPv4 地址类型（前端分组标签用）
+func ipv4Kind(ip net.IP) string {
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip4[0] == 10:
+			return "private"
+		case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
+			return "private"
+		case ip4[0] == 192 && ip4[1] == 168:
+			return "private"
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127: // 100.64/10 CGNAT（Tailscale 常用）
+			return "cgnat"
+		}
+	}
+	return "public"
 }
 
 // ipv6SelfTest 在指定地址上监听 TCP 端口并回连自身，验证地址真实可用（可绑定、协议栈就绪）

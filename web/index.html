@@ -366,6 +366,11 @@
   .netItem code { color: #8fa3c4; font-size: 12px; flex: 1; word-break: break-all; }
   .netItem .btn { flex-shrink: 0; }
   .netDot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .addrGroup { margin-bottom: 10px; }
+  .addrGroupHead { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; font-size: 12px; color: #c7d3ea; }
+  .addrGroupHead .addrGroupDesc { font-size: 11px; color: #6b7c99; font-weight: 400; }
+  .addrKind { font-size: 10px; color: #9fb3d1; background: rgba(96,165,250,0.14); border: 1px solid rgba(96,165,250,0.3); border-radius: 4px; padding: 0 5px; flex-shrink: 0; }
+  .addrNote { font-size: 11px; color: #6b7c99; flex: 1 1 100%; margin-left: 16px; }
   .shareRow { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
   .shareRow .netItem { flex: 1 1 auto; margin-bottom: 0; min-width: 0; }
   .shareRow .netQr { flex: none; }
@@ -602,6 +607,7 @@
       <div class="aboutRow"><span>页面已打开</span><span id="aboutPageUp">-</span></div>
       <div class="aboutRow"><span>本地缓存时间</span><span id="aboutCache">-</span></div>
       <div class="aboutRow" style="margin-top:8px;color:#9fb3d1;font-weight:600"><span>主机网络检测</span><span style="font-weight:400;font-size:11px">（服务器所在电脑）</span></div>
+      <div class="aboutRow"><span>本机 IPv4 地址</span><span id="aboutIpv4Addrs">-</span></div>
       <div class="aboutRow"><span>主机 IPv6 地址</span><span id="aboutIpv6Addrs">-</span></div>
       <div class="aboutRow"><span>主机 IPv6 出站</span><span id="aboutIpv6Route">-</span></div>
       <div class="aboutRow"><span>主机公网 IPv6</span><span id="aboutIpv6Public">-</span></div>
@@ -985,7 +991,7 @@ const pubIceRetry = {}; // pcType(publish/camera/audio-mic/audio-system) -> ICE 
 const pendingCands = {}; // pcType -> 候选缓存（answer 未应用时 addIceCandidate 失败重试用）
 let myStream = null, myTrack = null;
 let myStreamStart = 0, myCamStart = 0; const myAudioStart = { mic: 0, system: 0 }; // 自己各共享会话开始时间（徽章时长）
-let iceServers = [], addrList = [], port = 7553;
+let iceServers = [], addrList = [], addrGroups = {}, port = 7553;
 let peers = new Map();        // peerId -> info
 let streamOwners = new Map(); // streamId -> ownerId
 let streamCfg = new Map();    // streamId -> {frameRate, bitrate, width, height}（发送端配置）
@@ -1002,7 +1008,7 @@ let lastResub = 0;            // 订阅 ICE 失败重建防抖
 let wsRtt = null;
 let myWatchers = 0; // 当前观看我的共享的人数
 let chatSeen = new Set(); // 已渲染聊天消息的 seq（去重：历史/实时/重连可能重复下发）
-const appVer = '0.4.3'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
+const appVer = '0.4.4'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
 const sharerCfg = { width: 3840, height: 2160, frameRate: 60, bitrate: 30000000 };
 
 init();
@@ -1630,6 +1636,7 @@ async function refreshServerState() {
     const r = await fetch('/addrs');
     const d = await r.json();
     addrList = d.addrs || [];
+    addrGroups = d.addrGroups || {};
     port = d.port || 7553;
     iceServers = d.iceServers || [];
     myHostName = d.myHostName || '';
@@ -1652,11 +1659,27 @@ function isDirectHost(hn) {
   if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(hn)) return true; // 私有 IPv4 局域网直连
   if (/^f[cd][0-9a-f]{2}:|^fe[89ab][0-9a-f]:/i.test(hn)) return true; // ULA / 链路本地 IPv6 直连
   if (addrList.some(a => a.toLowerCase() === hn)) return true; // 服务器真实 IPv6
+  if (ipv6Info && ipv6Info.localIPv4 && ipv6Info.localIPv4.some(a => a === hn)) return true; // 服务器本机 IPv4 直连
   if (ipv6Info && ipv6Info.publicIPv4 && ipv6Info.publicIPv4 === hn) return true; // 公网 IPv4 直连
   return false; // 其余视为穿透/代理域名
 }
 function directUrl() {
   if (addrList.length) return `https://[${addrList[0]}]:${port}`;
+  // 无 IPv6：优先局域网 IPv4，兜底 Tailscale/公网 IPv4
+  const v4s = (ipv6Info && ipv6Info.localIPv4) || [];
+  const lan = v4s.filter(a => ipv4KindLabel(a) === '局域网')[0];
+  if (lan) return `https://${lan}:${port}`;
+  if (v4s.length) return `https://${v4s[0]}:${port}`;
+  if (ipv6Info && ipv6Info.publicIPv4) return `https://${ipv6Info.publicIPv4}:${port}`;
+  return '';
+}
+// 首选可达地址 URL（IPv6 优先，其次局域网 IPv4 / 任意 IPv4；无则空）
+function primaryHostUrl() {
+  if (addrList.length) return `https://[${addrList[0]}]:${port}`;
+  const v4s = (ipv6Info && ipv6Info.localIPv4) || [];
+  const lan = v4s.filter(a => ipv4KindLabel(a) === '局域网')[0];
+  if (lan) return `https://${lan}:${port}`;
+  if (v4s.length) return `https://${v4s[0]}:${port}`;
   if (ipv6Info && ipv6Info.publicIPv4) return `https://${ipv6Info.publicIPv4}:${port}`;
   return '';
 }
@@ -3294,7 +3317,10 @@ function renderAbout() {
   $('aboutCache').textContent = cacheTxt;
   // 主机网络检测（服务器所在电脑的 IPv6/IPv4 状态，refreshServerState 经 /addrs 获取）
   const v6 = ipv6Info || {};
-  const v6Addrs = (v6.localAddrs && v6.localAddrs.length) ? v6.localAddrs.join(', ') : '无（对方将无法通过 IPv6 访问）';
+  const v4List = (v6.localIPv4 && v6.localIPv4.length) ? v6.localIPv4 : [];
+  $('aboutIpv4Addrs').innerHTML = v4List.length
+    ? v4List.map(a => `${escapeHtml(a)} <span style="font-size:11px;color:#6b7c99">（${ipv4KindLabel(a)}）</span>`).join('<br>')
+    : '无';  const v6Addrs = (v6.localAddrs && v6.localAddrs.length) ? v6.localAddrs.join(', ') : '无（对方将无法通过 IPv6 访问）';
   $('aboutIpv6Addrs').textContent = v6Addrs;
   $('aboutIpv6Route').innerHTML = v6.route ? '<span class="ok">可用（可出站）</span>' : '<span class="warn">不可用</span>';
   $('aboutIpv6Public').innerHTML = v6.public
@@ -3304,6 +3330,7 @@ function renderAbout() {
   // IPv6 场景提示（与「分享观看地址」弹窗同一内容；访问地址取首个真实 IPv6，无则公网 IPv4）
   let aboutVisit = location.origin;
   if (addrList.length) aboutVisit = `https://[${addrList[0]}]:${port}`;
+  else if (v6.localIPv4 && v6.localIPv4.length) aboutVisit = `https://${v6.localIPv4[0]}:${port}`;
   else if (v6.publicIPv4) aboutVisit = `https://${v6.publicIPv4}:${port}`;
   renderIpv6Hint($('aboutIpv6Hint'), $('aboutIpv6CopyRow'), $('aboutIpv6CopyBtn'), aboutVisit);
   // 服务器重启状态（refreshServerState 检测；断开重连期间也能感知）
@@ -5583,9 +5610,10 @@ function fallbackCopy(txt, done) {
 }
 
 function renderAddrs() {
-  if (!addrList.length) return; // 无可用地址时跳过
+  const base = primaryHostUrl(); // 首选可达地址（IPv6 优先，其次局域网 IPv4）
+  if (!base) return; // 无可用地址时跳过
   const pwshCmd =
-    `curl.exe -k -o "$env:TEMP\\teashare-ca.crt" "https://[${addrList[0]}]:${port}/ca.crt"; ` +
+    `curl.exe -k -o "$env:TEMP\\teashare-ca.crt" "${base}/ca.crt"; ` +
     `Import-Certificate -FilePath "$env:TEMP\\teashare-ca.crt" -CertStoreLocation Cert:\\CurrentUser\\Root`;
   const fwCmd =
     `netsh advfirewall firewall add rule name="TeaShare-${port}" dir=in action=allow protocol=TCP localport=${port}\r\n` +
@@ -5619,21 +5647,61 @@ function makeQrSvg(text) {
   }
 }
 
-// 分享地址列表：本机（IPv6 + 公网 IPv4 兜底），单个或全部复制
-function buildShareUrls() {
-  const list = [];
-  const seenUrls = new Set();
-  addrList.forEach(a => {
-    const url = `https://[${a}]:${port}`;
-    if (!seenUrls.has(url)) { seenUrls.add(url); list.push({ label: '本机（IPv6）', url }); }
+// IPv4 地址类型中文标签（用于本地地址分组展示）
+function ipv4KindLabel(ip) {
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4 || p.some(n => isNaN(n))) return 'IPv4';
+  if (p[0] === 10 || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || (p[0] === 192 && p[1] === 168)) return '局域网';
+  if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return 'Tailscale';
+  return '公网 IPv4';
+}
+
+// 分享地址分组：优先用服务器下发的 addrGroups（含分组说明），缺失时本地按 ipv6Info 归组（兼容旧服务器）
+function buildShareGroups() {
+  const groups = [];
+  const seen = new Set();
+  const push = (title, desc, ip, kind, url, note) => {
+    if (seen.has(url)) return;
+    seen.add(url);
+    let g = groups.find(x => x.title === title);
+    if (!g) { g = { title, desc, rows: [] }; groups.push(g); }
+    g.rows.push({ ip, kind, url, note: note || '' });
+  };
+  // 服务器分组（后端已按 局域网/Tailscale/公网 分类并给出中文说明）
+  const G = addrGroups || {};
+  const kindOf = kind => (kind === 'private' ? '局域网' : kind === 'cgnat' ? 'Tailscale' : kind === 'loopback' ? '回环' : '公网');
+  const dump = (key, title, desc) => (G[key] || []).forEach(it => {
+    const v6 = it.ip.includes(':');
+    push(title, desc, it.ip, kindOf(it.kind), `https://${v6 ? '[' + it.ip + ']' : it.ip}:${port}`, it.note);
   });
-  // 公网 IPv4 可达时也提供（无 IPv6 场景的兜底入口，避免复制出 localhost 无效地址）
-  const v4 = (ipv6Info && ipv6Info.publicIPv4) || '';
-  if (v4 && !addrList.length) {
-    const url = `https://${v4}:${port}`;
-    if (!seenUrls.has(url)) { seenUrls.add(url); list.push({ label: '本机（公网 IPv4）', url }); }
+  if (G.loopback || G.localIPv4 || G.localIPv6 || G.publicIPv4 || G.publicIPv6) {
+    dump('loopback', '本机自测', '仅本机浏览器验证用');
+    dump('localIPv4', '本机 IPv4', '局域网 / Tailscale / 网卡地址（每行标注类型）');
+    dump('localIPv6', '本机 IPv6', '对方需开启 IPv6 才能访问');
+    dump('publicIPv4', '公网 IPv4（出口）', '通常需路由器端口转发或穿透才可从外网访问');
+    dump('publicIPv6', '公网 IPv6（出口）', '对方需开启 IPv6 才能访问');
+    if (groups.length) return groups;
   }
-  return list;
+  // 回退：旧服务器无 addrGroups，按 ipv6Info 本地归组
+  const ip4 = (ipv6Info && ipv6Info.localIPv4) || [];
+  const ip6 = (ipv6Info && ipv6Info.localAddrs) || [];
+  const pub4 = (ipv6Info && ipv6Info.publicIPv4) || '';
+  const pub6 = (ipv6Info && ipv6Info.publicIPv6) || '';
+  push('本机自测', '仅在本机浏览器验证用', '127.0.0.1', '回环', `https://127.0.0.1:${port}`);
+  ip4.filter(a => ipv4KindLabel(a) === '局域网').forEach(a => push('本机 IPv4', '局域网 / Tailscale / 网卡地址', a, '局域网', `https://${a}:${port}`, '局域网（同 WiFi/路由器可访问）'));
+  ip6.forEach(a => push('本机 IPv6', '对方需开启 IPv6 才能访问', a, 'IPv6', `https://[${a}]:${port}`));
+  ip4.filter(a => ipv4KindLabel(a) === 'Tailscale').forEach(a => push('本机 IPv4', '局域网 / Tailscale / 网卡地址', a, 'Tailscale', `https://${a}:${port}`, 'Tailscale 虚拟网 IP'));
+  ip4.filter(a => ipv4KindLabel(a) === '公网 IPv4').forEach(a => push('本机 IPv4', '局域网 / Tailscale / 网卡地址', a, '公网', `https://${a}:${port}`, '网卡公网 IPv4'));
+  if (pub4) push('公网 IPv4（出口）', '通常需路由器端口转发或穿透才可从外网访问', pub4, '公网', `https://${pub4}:${port}`);
+  if (pub6) push('公网 IPv6（出口）', '对方需开启 IPv6 才能访问', pub6, '公网', `https://[${pub6}]:${port}`);
+  return groups;
+}
+
+// 兼容旧调用：扁平地址列表（复制全部等仍用）
+function buildShareUrls() {
+  const out = [];
+  buildShareGroups().forEach(g => g.rows.forEach(r => out.push({ label: g.title, url: r.url })));
+  return out;
 }
 
 // IPv6 场景提示（关于/分享弹窗共用）：主机无 IPv6 → 建议主机开启；主机有 IPv6 → 提示浏览端开启（可复制提示发给对方）
@@ -5673,19 +5741,23 @@ function renderIpv6Hint(hintEl, copyRow, copyBtn, visitUrl) {
 }
 
 function renderShareList() {
-  const list = buildShareUrls();
+  const groups = buildShareGroups();
   const el = $('shareList');
-  el.innerHTML = list.map(x => `
-    <div class="shareRow">
-      <div class="netItem"><span class="netDot" style="background:#2a9d8f"></span><b>${escapeHtml(x.label)}</b>
-        <code>${escapeHtml(x.url)}</code><button class="btn mini" data-copy="${escapeHtml(x.url)}">复制</button>
-        <button class="btn mini" data-join="${escapeHtml(x.url)}" title="在新标签页打开该主机">加入</button></div>
-      <div class="netQr" data-qr="${escapeHtml(x.url)}"></div>
+  el.innerHTML = groups.length ? groups.map(g => `
+    <div class="addrGroup">
+      <div class="addrGroupHead"><b>${escapeHtml(g.title)}</b><span class="addrGroupDesc">${escapeHtml(g.desc)}</span></div>
+      ${g.rows.map(r => `
+      <div class="shareRow">
+        <div class="netItem"><span class="netDot" style="background:#2a9d8f"></span><span class="addrKind">${escapeHtml(r.kind)}</span>
+          <code>${escapeHtml(r.url)}</code><button class="btn mini" data-copy="${escapeHtml(r.url)}">复制</button>
+          <button class="btn mini" data-join="${escapeHtml(r.url)}" title="在新标签页打开该主机">加入</button>${r.note ? `<span class="addrNote">${escapeHtml(r.note)}</span>` : ''}</div>
+        <div class="netQr" data-qr="${escapeHtml(r.url)}"></div>
+      </div>`).join('')}
     </div>`).join('')
-    || '<div style="font-size:12px;color:#8fa3c4">暂无可用地址</div>';
+    : '<div style="font-size:12px;color:#8fa3c4">暂无可用地址</div>';
   // 每地址渲染二维码（手机扫码直接加入；内联 qrcode-generator）
   el.querySelectorAll('.netQr[data-qr]').forEach(q => {
-    q.innerHTML = makeQrSvg(q.dataset.qr) + '<span class="qrHint">手机扫码加入</span>';
+    q.innerHTML = makeQrSvg(q.dataset.qr) + '<span class="qrHint">扫码加入</span>';
   });
   el.querySelectorAll('[data-copy]').forEach(b => {
     b.onclick = () => {
@@ -5701,14 +5773,17 @@ function renderShareList() {
       openCtrlApply('加入主机', `是否在新标签页加入该主机？\n${u}`, '加入', () => window.open(u, '_blank'));
     };
   });
+  const flat = buildShareUrls();
   $('shareCopyAll').onclick = () => {
-    const txt = [...new Set(list.map(x => x.url))].join('\n');
+    const txt = [...new Set(flat.map(x => x.url))].join('\n');
     const done = () => { $('shareCopyAll').textContent = '已复制'; setTimeout(() => $('shareCopyAll').textContent = '复制全部', 1500); };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done).catch(() => fallbackCopy(txt, done));
     else fallbackCopy(txt, done);
   };
   // IPv6 场景提示（与「关于」弹窗同一内容；复制提示里的访问地址取列表首个真实地址）
-  renderIpv6Hint($('shareIpv6Hint'), $('shareIpv6CopyRow'), $('shareIpv6CopyBtn'), list.length ? list[0].url : location.origin);
+  const ip6row = (groups.find(g => g.title === 'IPv6 地址') || {}).rows;
+  const visitUrl = ip6row && ip6row.length ? ip6row[0].url : (flat.length ? flat[0].url : location.origin);
+  renderIpv6Hint($('shareIpv6Hint'), $('shareIpv6CopyRow'), $('shareIpv6CopyBtn'), visitUrl);
 }
 
 </script>
