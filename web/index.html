@@ -610,7 +610,7 @@
       <div class="aboutRow" id="aboutIpv6Hint" style="margin-top:4px"></div>
       <div class="aboutRow" id="aboutIpv6CopyRow" hidden><button class="btn mini" id="aboutIpv6CopyBtn"></button></div>
       <div class="aboutRow" style="font-size:11px;color:#9fb3d1"><span>IPv6 检测网站：</span><a href="https://testipv6.cn/" target="_blank" rel="noopener">testipv6.cn</a><span>、</span><a href="https://www.bj-ipv6.com/z/" target="_blank" rel="noopener">bj-ipv6.com</a></div>
-      <div class="aboutRow" style="margin-top:6px"><span style="color:#9fb3d1">不想让用户每次重新输入新的 IPv6？</span><button class="btn mini" id="aboutProxyTut">公网穿透教程</button></div>
+      <div class="aboutRow" style="margin-top:6px"><span style="color:#9fb3d1">不想让用户每次重新输入新的 IPv6？</span><button class="btn mini" id="aboutProxyTut">公网穿透教程</button><button class="btn mini" id="aboutTailscaleTut">Tailscale 教程（推荐）</button></div>
       <div class="aboutRow"><span>提示音</span><label style="font-weight:400"><input type="checkbox" id="aboutSound" checked> 启用事件提示音</label></div>
       <div class="aboutRow"><button class="btn mini" id="aboutLogBtn">打开日志窗口</button></div>
       <div id="aboutRefresh" hidden style="margin-top:10px;color:#fde68a">检测到服务器已重启，<button class="btn mini" id="aboutRefreshBtn">刷新页面</button></div>
@@ -634,6 +634,13 @@
   <div class="modalBox" style="min-width:min(560px,92vw)">
     <div class="modalHead"><span>公网域名访问教程（内网穿透）</span><button class="btn mini" id="proxyTutClose">×</button></div>
     <div class="aboutBody" id="proxyTutBody"></div>
+  </div>
+</div>
+
+<div id="tailscaleTutModal" class="modal" hidden>
+  <div class="modalBox" style="min-width:min(600px,93vw)">
+    <div class="modalHead"><span>Tailscale 教程（推荐替代 FRP）</span><button class="btn mini" id="tailscaleTutClose">×</button></div>
+    <div class="aboutBody" id="tailscaleTutBody"></div>
   </div>
 </div>
 
@@ -995,7 +1002,7 @@ let lastResub = 0;            // 订阅 ICE 失败重建防抖
 let wsRtt = null;
 let myWatchers = 0; // 当前观看我的共享的人数
 let chatSeen = new Set(); // 已渲染聊天消息的 seq（去重：历史/实时/重连可能重复下发）
-const appVer = '0.4.2'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
+const appVer = '0.4.3'; // 版本标识（展示用，服务器 /addrs 亦下发 version；刷新判断基于服务器启动时间）
 const sharerCfg = { width: 3840, height: 2160, frameRate: 60, bitrate: 30000000 };
 
 init();
@@ -1288,6 +1295,33 @@ async function init() {
   };
   $('proxyTutClose').onclick = () => { $('proxyTutModal').hidden = true; };
   $('proxyTutModal').addEventListener('click', e => { if (e.target === $('proxyTutModal')) $('proxyTutModal').hidden = true; });
+  // Tailscale 教程弹窗（推荐：点到点直连，不受转发流量/端口限制，比 FRP 穿透更快更稳）
+  $('aboutTailscaleTut').onclick = () => {
+    $('tailscaleTutBody').innerHTML =
+      '<p class="hint">Tailscale 是一个基于 WireGuard 的虚拟组网工具：每台设备加入同一个虚拟网络后，彼此就像在同一个局域网里，<b>点到点直连</b>，不经过第三方转发。相比 FRP/樱花穿透，它不受转发服务器的流量与带宽限制，画质更稳、速度更快，而且不用暴露公网端口。</p>' +
+      '<p style="font-weight:600;color:#c7d3ea;margin:10px 0 4px">一、准备工作</p>' +
+      '<p class="hint">在<strong>共享端</strong>（运行本程序的电脑）和<strong>观看端</strong>（对方的电脑/手机）都安装 Tailscale（<a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a>，Windows/macOS/Linux/安卓/iOS 都有）。</p>' +
+      '<p style="font-weight:600;color:#c7d3ea;margin:10px 0 4px">二、登录同一个账号（同一 tailnet）</p>' +
+      '<p class="hint">两台设备都登录 Tailscale 时用<b>同一个账号</b>（如同一个 Google/微软/GitHub 账号）即可，它们会自动出现在同一虚拟网络里，互相能直接访问，无需额外「共享设备」。</p>' +
+      '<p style="font-weight:600;color:#c7d3ea;margin:10px 0 4px">三、如果对方不想登录你的账号（用「设备共享」）</p>' +
+      '<p class="hint">1. 共享端登录 Tailscale 后台 <a href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Machines</a>，找到运行本程序的电脑，点右侧菜单选 <b>Share</b>；<br>' +
+      '2. 输入对方的邮箱（或点「Copy invite link」复制邀请链接发给对方）——<b>邀请链接等同于密码，只发给可信的人</b>；<br>' +
+      '3. 对方点链接、登录<b>他自己的</b> Tailscale 账号并接受，这台共享端设备就会出现在对方的设备列表里；<br>' +
+      '4. 对方只能在列表里看到你共享的这一台设备，看不到你网络里的其它设备。</p>' +
+      '<p style="font-weight:600;color:#c7d3ea;margin:10px 0 4px">四、打开本程序（两种方式任选）</p>' +
+      '<p class="hint">· <b>直接用 IP</b>：在对方设备上，用浏览器打开 <code>https://&lt;共享端的 Tailscale IP&gt;:7553</code>（IP 形如 100.x.x.x，可在 Tailscale 客户端或后台 Machines 页面看到）。首次访问浏览器会提示证书：共享端浏览器点「继续」即可，对方浏览器若拦截，需按本程序引导安装 CA 证书。<br>' +
+      '· <b>用设备名 + 私有 HTTPS（省去装 CA）</b>：在共享端开启 <code>tailscale serve</code>，用设备名（MagicDNS）访问，由 Tailscale 自动签发可信证书，浏览器直接信任：<br>' +
+      '　a. 后台 <b>DNS</b> 页开启 MagicDNS，并开启 <b>HTTPS Certificates</b>；<br>' +
+      '　b. 共享端命令行执行：<code>tailscale serve --bg --https=443 https://127.0.0.1:7553</code>；<br>' +
+      '　c. 对方浏览器打开 <code>https://&lt;共享端设备名&gt;.&lt;你的tailnet&gt;.ts.net</code> 即可，无需装证书。</p>' +
+      '<p style="font-weight:600;color:#c7d3ea;margin:10px 0 4px">五、注意</p>' +
+      '<p class="hint">· 点到点直连成功时速度最好；双方网络 NAT 严格时会自动走 Tailscale 的中继（DERP），仍比普通穿透稳，但速度受中继影响。<br>' +
+      '· Tailscale 只负责让设备互相「看得见」，本程序（服务器）仍需保持运行。<br>' +
+      '· 想彻底公开给任意人（无需对方登录 Tailscale）再用 Tailscale Funnel 或前述公网穿透。</p>';
+    $('tailscaleTutModal').hidden = false;
+  };
+  $('tailscaleTutClose').onclick = () => { $('tailscaleTutModal').hidden = true; };
+  $('tailscaleTutModal').addEventListener('click', e => { if (e.target === $('tailscaleTutModal')) $('tailscaleTutModal').hidden = true; });
   // 日志窗口：打开订阅（拉历史+实时），关闭退订；模式切换 / 清空
   $('btnLog').innerHTML = ICON_TERMINAL;
   $('btnLog').onclick = () => { if (logOpen) closeLog(); else openLog(); };
