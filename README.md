@@ -178,6 +178,7 @@ Tailscale 是基于 WireGuard 的虚拟组网工具：每台设备加入同一�
 提供两种版本，任选其一（约 18 MB / 安装包约 10 MB）：
 
 - **蓝奏云下载**：[点击进入](https://wwaul.lanzout.com/b00g4f9iva)，访问密码 `TeaTea`
+- **百度网盘下载**：[点击进入](https://pan.baidu.com/s/1hNnpjykACIMKJ57MCeHcog?pwd=Tea2)，提取码 `Tea2`
 - **123 云盘下载**：[点击进入](https://1818650178.share.123pan.cn/123pan/gjihjv-9vTwd)
 - **夸克网盘下载**：[点击进入](https://pan.quark.cn/s/0fc6a68aea08)
 - **GitHub 仓库资源页面**：[Releases](https://github.com/TeaClearInkII/TeaRTC-Share/releases)
